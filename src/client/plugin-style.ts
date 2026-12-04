@@ -35,6 +35,8 @@ export const PLUGIN_STYLE = `
 .dsh-ig-check-row input[type=checkbox]{width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary,#4c78ff);margin:0}
 .dsh-ig-model-picker{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px 12px;max-height:180px;overflow-y:auto;padding:2px 0}
 .dsh-ig-model-picker .dsh-ig-check-row{min-width:0}
+.dsh-ig-model-picker .dsh-ig-check-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-ig-model-picker .dsh-ig-model-default{flex:none}
 .dsh-ig-model-option{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .dsh-ig-model-default{flex:none;color:var(--dsw-alias-label-tertiary,#7b818b);font-size:11px}
 .dsh-ig-savedto{font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#7b818b);word-break:break-all}

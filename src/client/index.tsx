@@ -61,6 +61,7 @@ import { GalleryViewTab, type GalleryViewTabProps, type LocaleService } from './
 import { GeneratedImageCard, GeneratedImagesCard, PromotedImageResultNode, type ImageCardFace } from './image-result-view.js'
 export { GeneratedImageCard, GeneratedImagesCard, PromotedImageResultNode } from './image-result-view.js'
 import { DICT, type DictKey } from './plugin-i18n.js'
+import { isFavoriteModel, loadFavoriteModels, sortWithFavorites, toggleFavoriteModel } from './model-favorites.js'
 import { feedLanguageSettingFromScope, getLanguageSetting, normalizeLanguageSetting, resolveLanguage, subscribeLanguageSetting, type LanguageSetting } from './language-setting.js'
 import { pickAppLanguage, pickLocaleText, type AppLanguage } from '../app-language.js'
 import { PLUGIN_STYLE } from './plugin-style.js'
@@ -815,6 +816,8 @@ export function ImageGenerationSettingsCard(props: SettingsCardProps) {
   const [workspaceMessage, setWorkspaceMessage] = useState('')
   const [workspaceMessageIsError, setWorkspaceMessageIsError] = useState(false)
   const [rows, setRows] = useState<ProviderRows>(() => rowsFromSettings(props.scope.getSnapshot().value))
+  /** Starred models, shared with the Studio model picker via localStorage. */
+  const [favoriteModels, setFavoriteModels] = useState<Set<string>>(() => loadFavoriteModels())
   // Last persisted derivation per row: a field is only re-adopted while the
   // draft still mirrors it, so unrelated snapshot changes (a proxy-only save)
   // never reset in-progress edits (#180 review).
@@ -1632,7 +1635,7 @@ export function ImageGenerationSettingsCard(props: SettingsCardProps) {
             <div className="dsh-ig-field">
               <span className="dsh-ig-label">{t('availableModels')}</span>
               <div className="dsh-ig-model-picker">
-                {compatModelChoices.map(id => {
+                {sortWithFavorites(compatModelChoices, favoriteModels, id => id).map(id => {
                   const isDefault = row.model.trim() === id
                   const checked = isDefault || row.models.includes(id)
                   return (
@@ -1648,11 +1651,21 @@ export function ImageGenerationSettingsCard(props: SettingsCardProps) {
                       />
                       <span className="dsh-ig-model-option">{id}</span>
                       {isDefault ? <span className="dsh-ig-model-default">{t('defaultModelTag')}</span> : null}
+                      <button
+                        type="button"
+                        className={`dsh-ig-model-star-cell ${isFavoriteModel(favoriteModels, id) ? 'is-active' : ''}`}
+                        aria-pressed={isFavoriteModel(favoriteModels, id)}
+                        title={isFavoriteModel(favoriteModels, id) ? t('favoriteModelsRemove') : t('favoriteModelsAdd')}
+                        onClick={event => {
+                          event.preventDefault()
+                          setFavoriteModels(current => toggleFavoriteModel(current, id))
+                        }}
+                      />
                     </label>
                   )
                 })}
               </div>
-              <span className="dsh-ig-hint">{t('availableModelsHint')}</span>
+              <span className="dsh-ig-hint">{t('availableModelsHint')} {t('favoriteModelsHint')}</span>
             </div>
           ) : null}
           {provider === 'openai-compat' ? (

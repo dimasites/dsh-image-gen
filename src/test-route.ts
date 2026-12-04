@@ -96,6 +96,68 @@ export type ModelsResult =
   | { ok: true; models: string[] }
   | { ok: false; reason: 'missing-key' | 'unauthorized' | 'error'; message?: string }
 
+/**
+ * Rich catalog entry for the Studio model picker: a per-image price in rubles
+ * when the relay publishes pricing, plus the edit / async-task capability
+ * flags derived from the entry's accepted inputs and served endpoints.
+ */
+export type CatalogModelEntry = { priceRubPerImage?: number; edit: boolean; asyncTask: boolean }
+export type CatalogResult =
+  | { ok: true; models: Record<string, CatalogModelEntry> }
+  | { ok: false; reason: 'missing-key' | 'unauthorized' | 'error'; message?: string }
+
+/**
+ * Normalize an OpenAI-style `/v1/models` payload (relay variants such as
+ * polza.ai attach `type: "image"`, `top_provider.pricing` and an `endpoints`
+ * list) into image-capable catalog entries keyed by model id. Relay entries
+ * carry per-request / tier prices in rubles; token-priced image models are
+ * converted with a typical ~1,100 output-token image.
+ */
+export function normalizeCatalogPayload(payload: unknown): Record<string, CatalogModelEntry> {
+  if (typeof payload !== 'object' || payload === null) return {}
+  const data = (payload as { data?: unknown }).data
+  const models = (payload as { models?: unknown }).models
+  const entries = Array.isArray(data) ? data : Array.isArray(models) ? models : undefined
+  const catalog: Record<string, CatalogModelEntry> = {}
+  if (entries === undefined) return catalog
+  for (const entry of entries) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as Record<string, unknown>
+    const id = typeof record.id === 'string' ? record.id.trim() : ''
+    if (id.length === 0) continue
+    const type = typeof record.type === 'string' ? record.type.toLowerCase() : ''
+    const endpoints = Array.isArray(record.endpoints) ? record.endpoints.filter((item): item is string => typeof item === 'string') : []
+    const modality = (record.architecture as { modality?: unknown } | undefined)?.modality
+    const looksImage = type === 'image'
+      || modality === 'image'
+      || endpoints.some(endpoint => /images?\/(?:generations|edits|images)/.test(endpoint))
+      || filterRelayImageModelIds([id]).length === 1
+    if (!looksImage) continue
+    const normalized: CatalogModelEntry = { edit: false, asyncTask: false }
+    const modalities = (record.architecture as { input_modalities?: unknown } | undefined)?.input_modalities
+    if (Array.isArray(modalities) && modalities.includes('image')) normalized.edit = true
+    if (endpoints.some(endpoint => endpoint.includes('/media') || endpoint.includes('/tasks'))) normalized.asyncTask = true
+    const pricing = (record.top_provider as { pricing?: unknown } | undefined)?.pricing
+    if (typeof pricing === 'object' && pricing !== null) {
+      const table = pricing as Record<string, unknown>
+      const perRequest = (table.per_request as { cost_rub?: unknown } | undefined)?.cost_rub
+      const tiers = Array.isArray(table.tiers) ? table.tiers as unknown[] : []
+      const tierCosts = tiers
+        .map(tier => typeof (tier as { cost_rub?: unknown })?.cost_rub === 'string' ? Number.parseFloat((tier as { cost_rub: string }).cost_rub) : Number.NaN)
+        .filter(cost => Number.isFinite(cost) && cost > 0)
+      const tokenPrice = (table.image_output_per_million as { value?: unknown } | undefined)?.value
+      const tokenCost = typeof tokenPrice === 'string' ? Number.parseFloat(tokenPrice) : Number.NaN
+      const cost = typeof perRequest === 'string' ? Number.parseFloat(perRequest)
+        : tierCosts.length > 0 ? Math.min(...tierCosts)
+        : Number.isFinite(tokenCost) && tokenCost > 0 ? tokenCost * 1_100 / 1_000_000
+        : Number.NaN
+      if (Number.isFinite(cost) && cost > 0) normalized.priceRubPerImage = cost
+    }
+    catalog[id] = normalized
+  }
+  return catalog
+}
+
 /** Extract bare model ids from a Google `list models` payload (`models/{id}`). */
 export function parseGoogleModelIds(payload: unknown): string[] {
   if (typeof payload !== 'object' || payload === null) return []
@@ -224,6 +286,25 @@ export async function fetchGoogleImageModels(
   if (!result.ok) return result
   if (result.payload === null) return { ok: false, reason: 'error', message: '响应不是有效的 JSON' }
   return { ok: true, models: filterImageModelIds(parseGoogleModelIds(result.payload)) }
+}
+
+/**
+ * Pull the priced, capability-tagged image catalog from the relay behind the
+ * openai-compat row (polza.ai and friends enrich `/v1/models` with pricing,
+ * modality and endpoint metadata).
+ */
+export async function fetchOpenAIModelCatalog(
+  config: Config,
+  apiKey: string | undefined,
+  signal?: AbortSignal | undefined,
+): Promise<CatalogResult> {
+  if (apiKey === undefined) return { ok: false, reason: 'missing-key' }
+  const base = config.openaiCompatBaseURL?.trim() ?? ''
+  if (base.length === 0) return { ok: false, reason: 'error', message: 'Base URL is not configured' }
+  const result = await fetchClassifiedJson(providerTransport(config.providerProxies, 'openai-compat')?.fetch ?? fetch, joinUrl(base, 'models'), { authorization: `Bearer ${apiKey}` }, apiKey, signal)
+  if (!result.ok) return result
+  if (result.payload === null) return { ok: false, reason: 'error', message: '响应不是有效的 JSON' }
+  return { ok: true, models: normalizeCatalogPayload(result.payload) }
 }
 
 /** Pull and filter image-capable models from an OpenAI-compatible endpoint (official, relay, Ark, xAI, Zhipu). */
@@ -391,6 +472,20 @@ export async function serveTestConnection(req: IncomingMessage, res: ServerRespo
         : active === 'dashscope'
           ? await fetchDashScopeImageModels(requestConfig(), apiKey)
           : await fetchOpenAIImageModels(active as 'openai' | 'openai-compat' | 'seedream' | 'xai' | 'zhipu', requestConfig(), apiKey)
+    } catch (error) {
+      result = { ok: false, reason: 'error', message: error instanceof Error ? error.message : String(error) }
+    }
+    return json(res, 200, result)
+  }
+
+  if (action === 'catalog') {
+    // Rich per-model meta (price, edit/async badges) for the Studio model
+    // picker; only the relay row exposes a priced catalog.
+    if (active !== 'openai-compat') return jsonError(res, 400, 'models-unsupported')
+    let result: CatalogResult
+    try {
+      const apiKey = await deps.resolveKey('openai-compat', channel)
+      result = await fetchOpenAIModelCatalog(requestConfig(), apiKey)
     } catch (error) {
       result = { ok: false, reason: 'error', message: error instanceof Error ? error.message : String(error) }
     }

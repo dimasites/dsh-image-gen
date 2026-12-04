@@ -40,6 +40,8 @@ import { studioSession, type StudioViewState } from './studio-session.js'
 import { copyImageBlob, downloadBlobUrl, formatRelativeTime } from './browser-image-utils.js'
 import { buildComparisonTargets, comparisonOptionUnion, comparisonOutputOptions, initialComparisonProviders } from './multi-model-compare.js'
 import { WatermarkControl } from './watermark-control.js'
+import { fetchModelCatalog, formatModelPriceRub, type ModelCatalogEntry } from './model-catalog.js'
+import { isFavoriteModel, loadFavoriteModels, sortWithFavorites, toggleFavoriteModel } from './model-favorites.js'
 import { clearStudioTlCanvases, StudioTlCanvas } from './tl/studio-tl-canvas.js'
 import { StudioCanvasGate, studioCanvasLicenseState } from './tl/studio-canvas-gate.js'
 import { pushTlLandings } from './tl/tl-canvas-bridge.js'
@@ -134,6 +136,7 @@ export const COPY = {
     resolution: '分辨率', generationQuality: '生成质量', watermarkNote: '水印选项仅用于已确认支持当前操作的模型。',
     invalidReference: '无效参考图', deleteWorkspaceNetworkError: '删除请求网络异常 ({status})', deleteWorkspaceFailed: '工作区文件删除失败',
     prevImage: '上一张', nextImage: '下一张',
+    starAdd: '加入常用', starRemove: '移出常用', badgeEdit: '可改图', badgeAsync: '异步', badgeGenOnly: '仅生成',
   },
   en: {
     title: 'Cloud Image Studio', configured: 'API configured', unconfigured: 'Not configured', recent: 'Recent generations', empty: 'No generated images yet',
@@ -177,6 +180,7 @@ export const COPY = {
     resolution: 'Resolution', generationQuality: 'Generation quality', watermarkNote: 'Watermark applies only to models with confirmed support for this operation.',
     invalidReference: 'Invalid reference image', deleteWorkspaceNetworkError: 'Delete request failed ({status})', deleteWorkspaceFailed: 'Failed to delete workspace files',
     prevImage: 'Previous image', nextImage: 'Next image',
+    starAdd: 'Add to favorites', starRemove: 'Remove from favorites', badgeEdit: 'Edit', badgeAsync: 'Async', badgeGenOnly: 'Generate only',
   },
   ru: {
     title: 'Студия генерации изображений', configured: 'API настроен', unconfigured: 'Не настроен', recent: 'Недавние генерации', empty: 'Пока нет изображений',
@@ -220,6 +224,7 @@ export const COPY = {
     resolution: 'Разрешение', generationQuality: 'Качество генерации', watermarkNote: 'Водяной знак применяется только к моделям с подтверждённой поддержкой этой операции.',
     invalidReference: 'Некорректный референс', deleteWorkspaceNetworkError: 'Не удалось выполнить запрос на удаление ({status})', deleteWorkspaceFailed: 'Не удалось удалить файлы рабочей папки',
     prevImage: 'Предыдущее изображение', nextImage: 'Следующее изображение',
+    starAdd: 'В избранное', starRemove: 'Убрать из избранного', badgeEdit: 'Правка', badgeAsync: 'Асинх.', badgeGenOnly: 'Только генерация',
   },
 } as const
 
@@ -227,6 +232,57 @@ type CopyKey = keyof typeof COPY.zh
 
 /** localStorage flag remembering that the one-time infinite-canvas hint was dismissed. */
 const INFINITE_CANVAS_HINT_KEY = 'dsh-ig-infinite-canvas-hint-dismissed'
+
+/**
+ * Model dropdown with rich meta: favorites sort first, each option carries a
+ * ★ marker plus price and capability badges, and the star button toggles the
+ * current model's favorite. The native <select> keeps the OS dropdown; the
+ * rich row mirrors it for the closed state.
+ */
+const ModelSelect: FC<{
+  label: string
+  value: string
+  options: Array<{ value: string; label: string }>
+  catalog: Record<string, ModelCatalogEntry>
+  favorites: Set<string>
+  onChange(value: string): void
+  onToggleFavorite(modelId: string): void
+  labels: { starAdd: string; starRemove: string; badgeEdit: string; badgeAsync: string; badgeGenOnly: string }
+}> = ({ label, value, options, catalog, favorites, onChange, onToggleFavorite, labels }) => {
+  const metaOf = (modelId: string): string => {
+    const entry = catalog[modelId]
+    if (entry === undefined) return ''
+    const price = formatModelPriceRub(entry.priceRubPerImage)
+    const badges = [entry.edit ? labels.badgeEdit : labels.badgeGenOnly, entry.asyncTask ? labels.badgeAsync : ''].filter(part => part.length > 0)
+    return [price, badges.join(' · ')].filter(part => part !== undefined && part.length > 0).join(' · ')
+  }
+  const favorite = isFavoriteModel(favorites, value)
+  const currentMeta = metaOf(value)
+  return <div className="dsh-ig-field-select dsh-ig-model-select">
+    <span>{label}</span>
+    <div className="dsh-ig-model-select-row">
+      <select value={value} onChange={event => onChange(event.target.value)} aria-label={label}>
+        {options.map(option => {
+          const meta = metaOf(option.value)
+          return <option key={option.value} value={option.value}>
+            {`${isFavoriteModel(favorites, option.value) ? '★ ' : ''}${option.label}${meta.length > 0 ? ` — ${meta}` : ''}`}
+          </option>
+        })}
+      </select>
+      <span className="dsh-ig-model-select-text" aria-hidden="true">
+        <span className="dsh-ig-model-select-name">{`${favorite ? '★ ' : ''}${options.find(option => option.value === value)?.label ?? value}`}</span>
+        {currentMeta.length > 0 ? <span className="dsh-ig-model-select-meta">{currentMeta}</span> : null}
+      </span>
+      <button
+        type="button"
+        className={`dsh-ig-model-star ${favorite ? 'is-active' : ''}`}
+        aria-pressed={favorite}
+        title={favorite ? labels.starRemove : labels.starAdd}
+        onClick={() => onToggleFavorite(value)}
+      />
+    </div>
+  </div>
+}
 
 export interface StudioWorkspaceProps {
   workspaceId?: string | undefined
@@ -322,6 +378,10 @@ export const StudioView: FC<{
   const [provider, setProvider] = useState<StudioProvider>('google')
   const [channel, setChannel] = useState<string | undefined>(undefined)
   const [model, setModel] = useState('')
+  /** Starred models (shared with the settings card) — they lead the dropdown. */
+  const [favoriteModels, setFavoriteModels] = useState<Set<string>>(() => loadFavoriteModels())
+  /** Relay model catalog (price + capability meta) for the dropdown rows. */
+  const [modelCatalog, setModelCatalog] = useState<Record<string, ModelCatalogEntry>>({})
   const [ratio, setRatio] = useState('1:1')
   const [quality, setQuality] = useState('1K')
   const [resolution, setResolution] = useState('1K')
@@ -551,6 +611,35 @@ export const StudioView: FC<{
     })
   }, [credentialEvents, loadConfig])
 
+  // Rich model meta (price / edit / async badges) for the relay row; a failed
+  // catalog simply leaves the dropdown plain.
+  useEffect(() => {
+    if (provider !== 'openai-compat') {
+      setModelCatalog({})
+      return
+    }
+    const controller = new AbortController()
+    void fetchModelCatalog('openai-compat', channel, controller.signal).then(entries => {
+      if (!controller.signal.aborted) setModelCatalog(entries)
+    })
+    return () => { controller.abort() }
+  }, [provider, channel])
+
+  // Saved relay credentials change the catalog behind the same channel id:
+  // drop the cached one (and the in-flight fetch) so the picker re-reads it.
+  useEffect(() => {
+    const refresh = () => {
+      if (provider !== 'openai-compat') return
+      const controller = new AbortController()
+      void fetchModelCatalog('openai-compat', channel, controller.signal).then(entries => {
+        if (!controller.signal.aborted) setModelCatalog(entries)
+      })
+    }
+    return credentialEvents === undefined ? undefined : credentialEvents.listen(() => {
+      window.setTimeout(refresh, 1_000)
+    })
+  }, [credentialEvents, provider, channel])
+
   useEffect(() => {
     let mounted = true
     // Gallery ids seen by the previous load: only an item that was in the
@@ -656,6 +745,12 @@ export const StudioView: FC<{
   }, [])
 
   const requestModel = mode === 'edit' && activeProfile?.editModel ? studioModelForMode(activeProfile, mode) : model
+  // Favorite models first, then the configured order; the dropdown labels carry
+  // price / capability meta through the catalog.
+  const modelOptions = useMemo(
+    () => activeProfile === undefined ? [] : sortWithFavorites(studioModelOptionsForMode(activeProfile, mode), favoriteModels, option => option.value),
+    [activeProfile, mode, favoriteModels],
+  )
   const configuredCount = config?.providers.filter(item => item.configured).length ?? 0
   // Split badge counts: BYOK keys and subscription sign-ins stay separately
   // visible so a number is never a mixed bag of semantics.
@@ -1974,7 +2069,7 @@ export const StudioView: FC<{
                 {comparisonWatermarkCapability.status === 'supported' ? <div className="dsh-ig-inline-note">{t('watermarkNote')}</div> : null}
                 {comparisonTargets.some(target => target.profile.provider === 'chatgpt-sub') && <div className="dsh-ig-inline-note">{t('subscriptionParameterHint')}</div>}
               </> : <>
-                <div className="dsh-ig-field-grid"><FieldSelect label={t('provider')} value={studioTargetKey(provider, channel)} onChange={changeProfile} options={config.providers.map(item => ({ value: studioTargetKey(item.provider, item.channel), label: `${studioProfileLabel(item, lang)}${item.configured ? '' : ` · ${t('unconfigured')}`}` }))} /><FieldSelect label={t('model')} value={requestModel} onChange={setModel} options={activeProfile === undefined ? [] : studioModelOptionsForMode(activeProfile, mode)} /></div>
+                <div className="dsh-ig-field-grid"><FieldSelect label={t('provider')} value={studioTargetKey(provider, channel)} onChange={changeProfile} options={config.providers.map(item => ({ value: studioTargetKey(item.provider, item.channel), label: `${studioProfileLabel(item, lang)}${item.configured ? '' : ` · ${t('unconfigured')}`}` }))} /><ModelSelect label={t('model')} value={requestModel} options={modelOptions} catalog={modelCatalog} favorites={favoriteModels} onChange={setModel} onToggleFavorite={id => setFavoriteModels(current => toggleFavoriteModel(current, id))} labels={{ starAdd: t('starAdd'), starRemove: t('starRemove'), badgeEdit: t('badgeEdit'), badgeAsync: t('badgeAsync'), badgeGenOnly: t('badgeGenOnly') }} /></div>
                 <div className="dsh-ig-field-grid is-output-grid">
                   <FieldSelect label={t('ratio')} value={ratio} onChange={setRatio} options={localizeRatioOptions(activeProfile?.ratioOptions ?? [], lang)} />
                   {resolutionOpts.length > 0 ? <FieldSelect label={t('resolution')} value={selectedResolution ?? ''} onChange={setResolution} options={resolutionOpts} /> : null}
